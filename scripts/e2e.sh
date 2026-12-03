@@ -64,6 +64,12 @@ post_wheel() {  # post_wheel <version> <sha256> <file>
 rm -rf "$DATA_DIR"
 mkdir -p "$WORK/targets"
 
+if [[ ! -f "$V1" || ! -f "$V2" ]]; then
+  echo "-- samples/dist missing; generating with samples/wheelgen.py (stdlib only)"
+  "$PY" "$ROOT/samples/wheelgen.py" 1.0.0 --outdir "$DIST"
+  "$PY" "$ROOT/samples/wheelgen.py" 2.0.0 --outdir "$DIST"
+fi
+
 say "sample wheels"
 ls -1 "$DIST"
 

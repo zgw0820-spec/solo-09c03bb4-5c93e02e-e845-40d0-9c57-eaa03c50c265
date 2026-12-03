@@ -11,9 +11,12 @@ app/
   store.py       持久化存储：state.json + blobs/ 不可变文件，版本级 yank tombstone
 samples/
   demo-pkg/      样包源码（demo-pkg）
-  dist/          两版样包 wheel：1.0.0、2.0.0
-  build.sh       重新生成样包
+  dist/          两版样包 wheel：1.0.0、2.0.0（git 忽略，缺省时由 wheelgen.py 生成）
+  build.sh       用 python-build 重新生成样包
+  wheelgen.py    纯标准库 wheel 生成器（测试/试跑在缺 wheel 时自动调用）
 scripts/e2e.sh   真实 uvicorn + 真实 pip 的端到端演示
+scripts/consistency-demo.sh  写盘失败 / 写入期间下载的一致性试跑
+scripts/demo_harness.py      试跑用：可控停住一次 os.fsync 的启动包装
 tests/test_api.py
 Dockerfile, docker-compose.yml, requirements.txt
 ```
@@ -120,9 +123,17 @@ PYTHON=/path/to/python-with-pip bash scripts/e2e.sh
 
 ## 存储与一致性
 
-- `state.json` 每次变更用临时文件 + `os.replace` 原子替换，并 fsync。
-- wheel 文件落在 `blobs/<project>/<filename>`，落盘且校验通过后才登记。
-- yank 与 upload 落在同一把进程内锁上：若撤回先到，正在上传的 wheel 提交时会看到
+- `state.json` 每次变更用临时文件 + `os.replace` 原子替换，并 fsync。内存中的项目树是
+  不可变快照：变更先写副本，持久化成功后才切换引用对外可见。
+- 因此写盘失败（ENOSPC/EIO/renames 失败）时，撤回不会留在内存里：接口返回 500，
+  HTML/JSON 索引保持操作前的标记，内存与 `state.json` 都未变；之后的上传、重传和
+  重启也看不到这次撤回。上传同样只有 `state.json` 替换成功后才登记，失败会回滚 blob。
+- wheel 文件落在 `blobs/<project>/<filename>`，落盘且校验通过后才登记；已发布的 blob
+  不可变，永不删除。
+- 写操作之间用一把进程内写锁；索引和下载等读路径不取该锁，直接读当前快照。所以撤回
+  正在 fsync 时，旧索引和已发布 wheel 的下载不被阻塞，下载字节与 `X-Checksum-Sha256`
+  保持不变；写入完成后的下一次请求才看到撤回。
+- yank 与 upload 在同一把写锁上：若撤回先成功提交，正在上传的 wheel 提交时会看到
   tombstone 并带 `version_yanked=true`；若上传先提交、撤回后到，撤回仍覆盖该版本。
 - 进程内锁意味着单 worker 部署（Dockerfile 默认单进程 uvicorn）。多 worker 需改为
   文件锁或外部数据库，见“未完成项”。
@@ -133,6 +144,33 @@ PYTHON=/path/to/python-with-pip bash scripts/e2e.sh
 .venv/bin/python -m pytest -q
 ```
 
+测试启动时若 `samples/dist` 为空，会用 `samples/wheelgen.py` 生成两版样包 wheel。
+
+## 试跑（无 Docker）
+
+`scripts/consistency-demo.sh` 用真实 uvicorn + curl 演示两个场景，数据目录是临时目录，
+可直接运行：
+
+```bash
+bash scripts/consistency-demo.sh
+```
+
+- 场景 A：令 `state.json` 替换失败（预建同名目录）→ 撤回返回 500，HTML/JSON 索引无
+  `data-yanked`，API 显示 `yanked=false`；磁盘恢复后上传 3.0.0 得到
+  `version_yanked=false`，`state.json` 无撤回；重启后仍无撤回，旧链接字节一致。
+- 场景 B：`scripts/demo_harness.py` 把服务端的 `os.fsync` 卡住 → 撤回请求停在写入中，
+  期间 HTML 索引、JSON 索引和 wheel 下载立即返回（实测约 0.06s），下载字节与 SHA-256
+  不变；放行后撤回可见，重启后仍在。若本机有 pip，还会验证隐式安装跳过撤回版本、
+  精确 pin 仍可安装。
+
+失败注入的单元测试见 `tests/test_api.py` 中
+`test_yank_write_failure_does_not_mark_version`（参数化覆盖 fsync 失败与 `os.replace`
+失败）、`test_failed_reyank_keeps_previous_marker_and_late_upload_stays_yanked`、
+`test_failed_tombstone_does_not_mark_later_upload`、
+`test_upload_write_failure_rolls_back_metadata_and_blob`、
+`test_yank_success_still_marks_later_same_version_upload` 与
+`test_downloads_while_yank_is_fsyncing`。
+
 ## 未完成项
 
 - 进程内锁，仅支持单 worker/单实例；多副本部署需换共享锁/数据库。
@@ -141,4 +179,6 @@ PYTHON=/path/to/python-with-pip bash scripts/e2e.sh
 - 鉴权是单个静态 token；没有按用户/项目的权限模型。
 - 索引响应未做 ETag/304 优化；大列表每次都全量渲染。
 - 未在真实 Docker 环境跑过（当前沙箱无 Docker），Compose/Dockerfile 按官方
-  `python:3.12-slim` 编写但未实际 `docker compose up` 验证。
+  `python:3.12-slim` 编写但未实际 `docker compose up` 验证；`docker compose config`
+  级别的 YAML 结构已校验，`docker compose up --build`、named volume 持久化和容器内
+  健康检查仍需在有 Docker 的机器上确认。

@@ -332,16 +332,30 @@ def create_app(
             reason = payload.get("reason")
             if reason is not None and not isinstance(reason, str):
                 raise HTTPException(status_code=400, detail="reason must be a string")
-        store.yank(
+        entry = store.yank(
             normalized=normalized,
             display_name=name.strip(),
             version=version,
             reason=reason,
         )
-        snapshot = store.project_snapshot(normalized)
-        assert snapshot is not None
-        entry = next(v for v in snapshot["versions"] if v["version"] == version)
-        return JSONResponse({"project": normalized, **entry})
+        return JSONResponse(
+            {
+                "project": normalized,
+                "version": entry.version,
+                "yanked": entry.yanked,
+                "reason": entry.reason,
+                "yanked_at": entry.yanked_at,
+                "files": [
+                    {
+                        "filename": f.filename,
+                        "sha256": f.sha256,
+                        "size": f.size,
+                        "uploaded_at": f.uploaded_at,
+                    }
+                    for f in sorted(entry.files.values(), key=lambda f: f.filename)
+                ],
+            }
+        )
 
     @app.get("/api/projects", name="list_projects")
     def list_projects() -> dict[str, Any]:
@@ -358,6 +372,14 @@ def create_app(
     @app.exception_handler(StoreError)
     def _store_error_handler(request: Request, exc: StoreError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+    @app.exception_handler(OSError)
+    def _os_error_handler(request: Request, exc: OSError) -> JSONResponse:
+        # Last line of defence: a failed disk operation must never leave the
+        # client thinking a yank or upload was accepted.
+        return JSONResponse(
+            status_code=500, content={"detail": f"storage error: {exc}"}
+        )
 
     return app
 

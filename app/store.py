@@ -11,11 +11,20 @@ A version-level yank is a tombstone: it is persisted even if the version has no
 files yet.  Uploads which finish after the tombstone was created are recorded
 as yanked too.  Blobs are never deleted, so previously published links keep
 working and re-uploads of the same filename must carry identical content.
+
+Consistency model: the in-memory project tree is an immutable snapshot.  Every
+mutation is applied to a shallow copy, persisted to ``state.json``, and only
+then published by swapping ``_projects``.  A failed save therefore leaves both
+the API-visible state and memory exactly as they were before the call.  Reads
+(Simple index, downloads) never take the write lock and keep serving the
+previous snapshot while a writer is fsyncing, so published wheels stay
+downloadable with unchanged bytes and SHA-256 during a yank.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import uuid
@@ -26,6 +35,7 @@ from typing import Optional
 
 SCHEMA_VERSION = 1
 DEFAULT_YANK_REASON = "yanked"
+_log = logging.getLogger("pypilab.store")
 
 
 def utcnow() -> str:
@@ -71,12 +81,21 @@ class ConflictError(StoreError):
     status_code = 409
 
 
+class StorageError(StoreError):
+    """The on-disk state could not be replaced; nothing was committed."""
+
+    status_code = 500
+
+
 class PackageStore:
     def __init__(self, data_dir: str | Path):
         self.root = Path(data_dir)
         self.blobs_dir = self.root / "blobs"
         self.tmp_dir = self.root / "tmp"
         self.state_path = self.root / "state.json"
+        # Writers serialize on this lock.  Readers deliberately never take it:
+        # they use the current immutable snapshot, so a slow fsync (yank,
+        # upload) cannot stall the Simple index or a download.
         self._lock = threading.RLock()
         self._projects: dict[str, ProjectEntry] = {}
 
@@ -87,43 +106,42 @@ class PackageStore:
 
     # ------------------------------------------------------------------ state
     def _load(self) -> None:
-        with self._lock:
-            if not self.state_path.exists():
-                self._projects = {}
-                return
-            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-            if raw.get("schema") != SCHEMA_VERSION:
-                raise RuntimeError(
-                    f"unsupported state schema {raw.get('schema')!r} in {self.state_path}"
-                )
-            projects: dict[str, ProjectEntry] = {}
-            for norm, p in raw.get("projects", {}).items():
-                versions: dict[str, VersionEntry] = {}
-                for ver, v in p.get("versions", {}).items():
-                    files = {
-                        fn: FileEntry(
-                            filename=f["filename"],
-                            sha256=f["sha256"],
-                            size=int(f["size"]),
-                            uploaded_at=f["uploaded_at"],
-                        )
-                        for fn, f in v.get("files", {}).items()
-                    }
-                    versions[ver] = VersionEntry(
-                        version=v["version"],
-                        yanked=bool(v.get("yanked", False)),
-                        reason=v.get("reason"),
-                        yanked_at=v.get("yanked_at"),
-                        files=files,
+        if not self.state_path.exists():
+            self._projects = {}
+            return
+        raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        if raw.get("schema") != SCHEMA_VERSION:
+            raise RuntimeError(
+                f"unsupported state schema {raw.get('schema')!r} in {self.state_path}"
+            )
+        projects: dict[str, ProjectEntry] = {}
+        for norm, p in raw.get("projects", {}).items():
+            versions: dict[str, VersionEntry] = {}
+            for ver, v in p.get("versions", {}).items():
+                files = {
+                    fn: FileEntry(
+                        filename=f["filename"],
+                        sha256=f["sha256"],
+                        size=int(f["size"]),
+                        uploaded_at=f["uploaded_at"],
                     )
-                projects[norm] = ProjectEntry(
-                    normalized=p["normalized"],
-                    display_name=p.get("display_name", norm),
-                    versions=versions,
+                    for fn, f in v.get("files", {}).items()
+                }
+                versions[ver] = VersionEntry(
+                    version=v["version"],
+                    yanked=bool(v.get("yanked", False)),
+                    reason=v.get("reason"),
+                    yanked_at=v.get("yanked_at"),
+                    files=files,
                 )
-            self._projects = projects
+            projects[norm] = ProjectEntry(
+                normalized=p["normalized"],
+                display_name=p.get("display_name", norm),
+                versions=versions,
+            )
+        self._projects = projects
 
-    def _serialize_locked(self) -> dict:
+    def _serialize(self, projects: dict[str, ProjectEntry]) -> dict:
         return {
             "schema": SCHEMA_VERSION,
             "projects": {
@@ -149,26 +167,66 @@ class PackageStore:
                         for ver, v in p.versions.items()
                     }
                 }
-                for norm, p in self._projects.items()
+                for norm, p in projects.items()
             },
         }
 
-    def _save_locked(self) -> None:
-        payload = json.dumps(self._serialize_locked(), indent=2, sort_keys=True)
-        fd, tmp_name = _mkstemp_in(self.root, "state.")
+    def _persist(self, projects: dict[str, ProjectEntry]) -> None:
+        """Atomically replace state.json with ``projects``.
+
+        Nothing is published to readers here: the caller swaps ``_projects``
+        only after this returns.  A failure while writing or renaming leaves
+        the old state file and the old in-memory snapshot untouched.
+        """
+        payload = json.dumps(self._serialize(projects), indent=2, sort_keys=True)
+        try:
+            fd, tmp_name = _mkstemp_in(self.root, "state.")
+        except OSError as exc:
+            raise StorageError(f"failed to persist state: {exc}") from exc
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
+            # os.replace is the commit point.  Once it succeeds the new state
+            # file is authoritative; a later directory-fsync error must not be
+            # reported as a failed mutation, or memory and disk would disagree.
             os.replace(tmp_name, self.state_path)
-            _fsync_dir(self.root)
-        except BaseException:
+        except BaseException as exc:
             try:
                 os.unlink(tmp_name)
-            except FileNotFoundError:
+            except OSError:
                 pass
+            if isinstance(exc, OSError):
+                raise StorageError(f"failed to persist state: {exc}") from exc
             raise
+        try:
+            _fsync_dir(self.root)
+        except OSError as exc:  # committed, durability best-effort
+            _log.warning("state.json replaced but directory fsync failed: %s", exc)
+
+    @staticmethod
+    def _clone_project(project: ProjectEntry) -> ProjectEntry:
+        return ProjectEntry(
+            normalized=project.normalized,
+            display_name=project.display_name,
+            versions=dict(project.versions),
+        )
+
+    @staticmethod
+    def _clone_version(version: VersionEntry) -> VersionEntry:
+        return VersionEntry(
+            version=version.version,
+            yanked=version.yanked,
+            reason=version.reason,
+            yanked_at=version.yanked_at,
+            files=dict(version.files),
+        )
+
+    def _current_projects(self) -> dict[str, ProjectEntry]:
+        # Snapshot swap is a single reference assignment; because published
+        # trees are never mutated in place, readers can traverse without locks.
+        return self._projects
 
     # ----------------------------------------------------------------- helpers
     def new_staging_path(self) -> Path:
@@ -176,15 +234,14 @@ class PackageStore:
         return self.tmp_dir / f"{uuid.uuid4().hex}.part"
 
     def find_file(self, normalized: str, filename: str) -> Optional[tuple[FileEntry, Path]]:
-        with self._lock:
-            project = self._projects.get(normalized)
-            if project is None:
-                return None
-            for version in project.versions.values():
-                entry = version.files.get(filename)
-                if entry is not None:
-                    return entry, self.blob_path(normalized, filename)
+        project = self._current_projects().get(normalized)
+        if project is None:
             return None
+        for version in project.versions.values():
+            entry = version.files.get(filename)
+            if entry is not None:
+                return entry, self.blob_path(normalized, filename)
+        return None
 
     def blob_path(self, normalized: str, filename: str) -> Path:
         return self.blobs_dir / normalized / filename
@@ -204,11 +261,15 @@ class PackageStore:
     ) -> CommitResult:
         """Publish an already checksum-verified staged file.
 
-        The lock is held across the version-yank check and the metadata save, so
-        a yank racing with this upload is always reflected on the resulting file.
+        The write lock is held across the version-yank check and the metadata
+        save, so a yank racing with this upload is always reflected on the
+        resulting file.  The new tree is only published after state.json has
+        been replaced; if persistence fails, memory and disk both keep the
+        pre-upload state and the blob is removed again.
         """
         with self._lock:
-            project = self._projects.get(normalized)
+            current = self._projects
+            project = current.get(normalized)
             existing: Optional[FileEntry] = None
             existing_version: Optional[VersionEntry] = None
             if project is not None:
@@ -240,33 +301,42 @@ class PackageStore:
                     version=existing_version,  # type: ignore[arg-type]
                 )
 
+            projects = dict(current)
             if project is None:
                 project = ProjectEntry(normalized=normalized, display_name=display_name)
-                self._projects[normalized] = project
-
+            else:
+                project = self._clone_project(project)
             version_entry = project.versions.get(version)
             if version_entry is None:
                 version_entry = VersionEntry(version=version)
-                project.versions[version] = version_entry
+            else:
+                version_entry = self._clone_version(version_entry)
 
             blob = self.blob_path(normalized, filename)
+            blob_existed = blob.exists()
             blob.parent.mkdir(parents=True, exist_ok=True)
             os.replace(staged_path, blob)
             _fsync_dir(blob.parent)
 
-            version_entry.files[filename] = FileEntry(
-                filename=filename,
-                sha256=sha256,
-                size=size,
-                uploaded_at=uploaded_at,
-            )
+            version_entry.files = {
+                **version_entry.files,
+                filename: FileEntry(
+                    filename=filename,
+                    sha256=sha256,
+                    size=size,
+                    uploaded_at=uploaded_at,
+                ),
+            }
+            project.versions = {**project.versions, version: version_entry}
+            projects[normalized] = project
             try:
-                self._save_locked()
+                self._persist(projects)
             except BaseException:
-                # Keep memory consistent with disk; the orphaned blob is harmless
-                # and a later identical upload will reclaim the same path.
-                version_entry.files.pop(filename, None)
+                # state.json is unchanged, so drop our unpublished blob too.
+                if not blob_existed:
+                    blob.unlink(missing_ok=True)
                 raise
+            self._projects = projects
 
             return CommitResult(
                 created=True,
@@ -282,84 +352,91 @@ class PackageStore:
         version: str,
         reason: Optional[str],
     ) -> VersionEntry:
+        """Mark a version yanked.  All-or-nothing: on a failed save the
+        in-memory tree is not touched, so the yank never leaks into a later
+        successful upload or into state.json after a restart.
+        """
         with self._lock:
-            project = self._projects.get(normalized)
+            projects = dict(self._projects)
+            project = projects.get(normalized)
             if project is None:
                 project = ProjectEntry(normalized=normalized, display_name=display_name)
-                self._projects[normalized] = project
+            else:
+                project = self._clone_project(project)
             entry = project.versions.get(version)
             if entry is None:
                 # Tombstone: no files yet, possibly an upload is still in flight.
                 entry = VersionEntry(version=version)
-                project.versions[version] = entry
+            else:
+                entry = self._clone_version(entry)
             if not entry.yanked:
                 entry.yanked = True
                 entry.yanked_at = utcnow()
                 entry.reason = reason or DEFAULT_YANK_REASON
             elif reason:
                 entry.reason = reason
-            self._save_locked()
+            project.versions = {**project.versions, version: entry}
+            projects[normalized] = project
+            self._persist(projects)
+            self._projects = projects
             return entry
 
     # ------------------------------------------------------------------- reads
     def project_snapshot(self, normalized: str) -> Optional[dict]:
-        with self._lock:
-            project = self._projects.get(normalized)
-            if project is None:
-                return None
-            return {
-                "project": project.normalized,
-                "display_name": project.display_name,
-                "versions": [
-                    {
-                        "version": v.version,
-                        "yanked": v.yanked,
-                        "reason": v.reason,
-                        "yanked_at": v.yanked_at,
-                        "files": [
-                            {
-                                "filename": f.filename,
-                                "sha256": f.sha256,
-                                "size": f.size,
-                                "uploaded_at": f.uploaded_at,
-                            }
-                            for f in sorted(v.files.values(), key=lambda f: f.filename)
-                        ],
-                    }
-                    for v in sorted(
-                        project.versions.values(), key=lambda v: version_key(v.version)
-                    )
-                ],
-            }
+        project = self._current_projects().get(normalized)
+        if project is None:
+            return None
+        return {
+            "project": project.normalized,
+            "display_name": project.display_name,
+            "versions": [
+                {
+                    "version": v.version,
+                    "yanked": v.yanked,
+                    "reason": v.reason,
+                    "yanked_at": v.yanked_at,
+                    "files": [
+                        {
+                            "filename": f.filename,
+                            "sha256": f.sha256,
+                            "size": f.size,
+                            "uploaded_at": f.uploaded_at,
+                        }
+                        for f in sorted(v.files.values(), key=lambda f: f.filename)
+                    ],
+                }
+                for v in sorted(
+                    project.versions.values(), key=lambda v: version_key(v.version)
+                )
+            ],
+        }
 
     def public_projects(self) -> list[dict]:
-        with self._lock:
-            out = []
-            for norm, p in sorted(self._projects.items()):
-                versions = [
-                    v for v in p.versions.values() if v.files
-                ]
-                if not versions:
-                    continue
-                out.append(
-                    {
-                        "project": p.normalized,
-                        "display_name": p.display_name,
-                        "versions": sorted(
-                            [v.version for v in versions], key=version_key
-                        ),
-                    }
-                )
-            return out
+        out = []
+        for norm, p in sorted(self._current_projects().items()):
+            versions = [
+                v for v in p.versions.values() if v.files
+            ]
+            if not versions:
+                continue
+            out.append(
+                {
+                    "project": p.normalized,
+                    "display_name": p.display_name,
+                    "versions": sorted(
+                        [v.version for v in versions], key=version_key
+                    ),
+                }
+            )
+        return out
 
     def simple_versions(self, normalized: str) -> Optional[list[VersionEntry]]:
         """Snapshot of versions that have files, newest first."""
-        with self._lock:
-            project = self._projects.get(normalized)
-            if project is None:
-                return None
-            versions = [v for v in project.versions.values() if v.files]
-            return sorted(versions, key=lambda v: version_key(v.version), reverse=True)
+        project = self._current_projects().get(normalized)
+        if project is None:
+            return None
+        versions = [v for v in project.versions.values() if v.files]
+        return sorted(versions, key=lambda v: version_key(v.version), reverse=True)
 
 
 def version_key(version: str):
